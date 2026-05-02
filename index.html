@@ -1,0 +1,972 @@
+#!/usr/bin/env python3
+"""
+GBP Review Replies - Flask Web App
+
+Usage:
+    python3 app.py
+
+Opens at http://localhost:8502
+"""
+import json
+import re
+import time
+import random
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+from flask import Flask, render_template_string, request, jsonify
+import anthropic
+from playwright.sync_api import sync_playwright
+
+# Load API keys from 203-gbp-setup .env
+load_dotenv(Path(__file__).parent.parent / "203-gbp-setup" / ".env")
+
+app = Flask(__name__)
+
+SESSION_PATH = Path("/Users/mac/Desktop/msp-launchpad/automations/203-gbp-setup/.gbp_session.json")
+
+_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+
+REPLY_RULES = """
+Reply to this Google review for an IT support company. Match this exact style: warm, casual, and conversational. Start with a genuine thank you that feels natural, not robotic. Keep it short, around 10 to 15 words per reply, no long paragraphs. Weave in 1 to 2 of these keywords naturally without forcing them: IT support services, managed IT services, managed IT support services, IT security services, business IT support, professional IT services, IT support and services. If the review mentions a team member by name, give them a shoutout. Add a light touch of humor only if the review tone allows it. End with an open offer to help anytime. Where relevant, naturally mention the business location from the Google Business Profile. Do not use em dashes. Do not use corporate or stiff language. Do not stuff keywords awkwardly.
+"""
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>GBP Review Replies - MSP Launchpad</title>
+    <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=Lexend:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --brand-500:#FF782D;--brand-400:#FF8F4F;
+            --bg-base:#0D0D10;--bg-elevated:#15151B;
+            --border-subtle:rgba(255,255,255,0.06);--border-default:rgba(255,255,255,0.10);
+            --text-primary:#F5F5F7;--text-secondary:#B8B8C4;--text-tertiary:#7A7A88;
+            --success:#A3E635;--warn:#FBBF24;--danger:#FB7185;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: var(--bg-base); color: var(--text-primary); font-family: 'Figtree', sans-serif; padding: 40px; }
+        .container { max-width: 900px; margin: 0 auto; }
+        .header { border-bottom: 2px solid var(--brand-500); padding-bottom: 20px; margin-bottom: 30px; }
+        .logo { font-family: 'Lexend', sans-serif; font-size: 1.4rem; font-weight: 600; }
+        .logo span { font-style: italic; }
+        .title { font-family: 'Lexend', sans-serif; font-size: 1.5rem; color: var(--brand-400); margin-top: 8px; }
+        .input-row { display: flex; gap: 12px; margin-bottom: 30px; }
+        input[type="text"] { flex: 1; background: var(--bg-elevated); border: 1px solid var(--border-default);
+            color: var(--text-primary); padding: 14px 18px; border-radius: 10px; font-size: 1rem; }
+        input[type="text"]:focus { outline: none; border-color: var(--brand-400); }
+        button { background: linear-gradient(135deg, #FF8F4F, #FFA572); color: #0D0D10; border: none;
+            padding: 14px 28px; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 1rem; }
+        button:hover { box-shadow: 0 2px 14px rgba(255,143,79,0.5); }
+        button:disabled { background: #333; color: #666; cursor: not-allowed; }
+        .review-card { background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+            border-radius: 16px; padding: 24px; margin-bottom: 20px; }
+        .review-name { font-weight: 600; color: var(--brand-400); font-size: 1.1rem; margin-bottom: 8px; }
+        .review-stars { color: var(--warn); margin-bottom: 12px; font-size: 1.2rem; }
+        .review-text { color: var(--text-secondary); line-height: 1.6; margin-bottom: 20px; }
+        textarea { width: 100%; background: var(--bg-base); border: 1px solid var(--border-default);
+            color: var(--text-primary); padding: 14px; border-radius: 10px; font-size: 1rem;
+            font-family: inherit; resize: vertical; min-height: 100px; }
+        textarea:focus { outline: none; border-color: var(--brand-400); }
+        .btn-row { display: flex; gap: 12px; margin-top: 16px; }
+        .btn-secondary { background: var(--bg-elevated); border: 1px solid var(--border-default); color: var(--text-secondary); }
+        .status { display: inline-block; padding: 6px 14px; border-radius: 20px; font-size: 0.8rem; font-weight: 600; margin-left: 12px; }
+        .status-posted { background: rgba(163,230,53,0.15); color: var(--success); }
+        .status-skipped { background: rgba(255,255,255,0.1); color: var(--text-tertiary); }
+        .loading { color: var(--text-tertiary); padding: 40px; text-align: center; }
+        .error { color: var(--danger); padding: 20px; background: rgba(251,113,133,0.1); border-radius: 10px; margin-bottom: 20px; }
+        .success { color: var(--success); padding: 20px; background: rgba(163,230,53,0.1); border-radius: 10px; margin-bottom: 20px; }
+        .no-session { text-align: center; padding: 60px 20px; }
+        .no-session p { color: var(--text-secondary); margin-bottom: 20px; }
+        #reviews { margin-top: 20px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="logo">MSP <span>Launchpad</span></div>
+            <div class="title">💬 GBP Review Replies</div>
+        </div>
+
+        {% if not session_exists %}
+        <div class="no-session">
+            <p>No GBP session found. Click below to log in.</p>
+            <button onclick="window.location.href='/login'">🔐 Open Login Browser</button>
+        </div>
+        {% else %}
+        <div class="input-row">
+            <input type="text" id="business" placeholder="Paste business name here...">
+            <button onclick="fetchReviews()">🔍 Fetch Reviews</button>
+        </div>
+        <div id="status"></div>
+        <div id="post-all-section" style="display:none; margin-bottom: 20px;">
+            <button onclick="postAll()" id="post-all-btn">📤 Post All Replies</button>
+            <span id="post-all-status" style="margin-left: 12px; color: var(--text-secondary);"></span>
+        </div>
+        <div id="reviews"></div>
+        {% endif %}
+    </div>
+
+    <script>
+        let currentBusiness = '';
+        let reviews = [];
+
+        async function fetchReviews() {
+            const business = document.getElementById('business').value.trim();
+            if (!business) return alert('Enter a business name');
+            currentBusiness = business;
+
+            document.getElementById('status').innerHTML = '<div class="loading">Fetching reviews...</div>';
+            document.getElementById('reviews').innerHTML = '';
+
+            const res = await fetch('/fetch', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({business})
+            });
+            const data = await res.json();
+
+            if (data.error) {
+                document.getElementById('status').innerHTML = '<div class="error">' + data.error + '</div>';
+                return;
+            }
+
+            reviews = data.reviews;
+            if (reviews.length === 0) {
+                document.getElementById('status').innerHTML = '<div class="success">No unanswered reviews found.</div>';
+                return;
+            }
+
+            document.getElementById('status').innerHTML = '<div class="loading">Found ' + reviews.length + ' review(s). Generating replies... 0%</div>';
+
+            // Generate all replies in PARALLEL for speed
+            let completed = 0;
+            const total = reviews.length;
+
+            const promises = reviews.map((r, i) =>
+                fetch('/generate', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({name: r.name, text: r.text})
+                })
+                .then(res => res.json())
+                .then(data => {
+                    reviews[i].reply = data.reply;
+                    completed++;
+                    const pct = Math.round((completed / total) * 100);
+                    document.getElementById('status').innerHTML = '<div class="loading">Generating replies... ' + pct + '%</div>';
+                })
+            );
+
+            await Promise.all(promises);
+
+            document.getElementById('status').innerHTML = '<div class="success">Ready! ' + reviews.length + ' reply(s) generated.</div>';
+            document.getElementById('post-all-section').style.display = 'block';
+            renderReviews();
+        }
+
+        function renderReviews() {
+            let html = '';
+            reviews.forEach((r, i) => {
+                const stars = '★'.repeat(r.stars) + '☆'.repeat(5 - r.stars);
+                html += `
+                <div class="review-card" id="card-${i}">
+                    <div class="review-name">${r.full_name}</div>
+                    <div class="review-stars">${stars}</div>
+                    <div class="review-text">${r.text}</div>
+                    <div id="reply-section-${i}">
+                        <textarea id="reply-text-${i}">${r.reply || ''}</textarea>
+                        <div class="btn-row">
+                            <button onclick="postReply(${i})">✅ Post to GBP</button>
+                            <button class="btn-secondary" onclick="skipReview(${i})">⏭️ Skip</button>
+                        </div>
+                    </div>
+                </div>`;
+            });
+            document.getElementById('reviews').innerHTML = html || '<p style="color:var(--text-tertiary)">No unanswered reviews found.</p>';
+        }
+
+        async function postReply(i) {
+            const reply = document.getElementById('reply-text-' + i).value;
+            const r = reviews[i];
+            const section = document.getElementById('reply-section-' + i);
+
+            section.innerHTML += '<div class="loading">Posting...</div>';
+
+            const res = await fetch('/post', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({business: currentBusiness, reviewer: r.full_name, reply})
+            });
+            const data = await res.json();
+
+            if (data.success) {
+                document.getElementById('card-' + i).innerHTML += '<span class="status status-posted">✓ Posted</span>';
+                section.innerHTML = '';
+            } else {
+                section.innerHTML = '<div class="error">Failed to post: ' + (data.error || 'Unknown error') + '</div>';
+            }
+        }
+
+        function skipReview(i) {
+            document.getElementById('reply-section-' + i).innerHTML = '';
+            document.getElementById('card-' + i).innerHTML += '<span class="status status-skipped">Skipped</span>';
+        }
+
+        async function postAll() {
+            const btn = document.getElementById('post-all-btn');
+            const statusEl = document.getElementById('post-all-status');
+            btn.disabled = true;
+
+            // Filter to reviews that haven't been posted or skipped yet
+            const pending = reviews.filter((r, i) => {
+                const section = document.getElementById('reply-section-' + i);
+                return section && section.innerHTML.includes('textarea');
+            });
+
+            if (pending.length === 0) {
+                statusEl.textContent = 'No pending reviews to post.';
+                btn.disabled = false;
+                return;
+            }
+
+            statusEl.textContent = `Posting ${pending.length} replies...`;
+
+            // Post each reply one by one (in order)
+            for (let idx = 0; idx < reviews.length; idx++) {
+                const section = document.getElementById('reply-section-' + idx);
+                if (!section || !section.innerHTML.includes('textarea')) continue;
+
+                const reply = document.getElementById('reply-text-' + idx)?.value;
+                if (!reply) continue;
+
+                statusEl.textContent = `Posting reply ${idx + 1} of ${reviews.length}...`;
+
+                const res = await fetch('/post-one', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({business: currentBusiness, reply})
+                });
+                const data = await res.json();
+
+                if (data.success) {
+                    document.getElementById('card-' + idx).innerHTML += '<span class="status status-posted">✓ Posted</span>';
+                    section.innerHTML = '';
+                } else {
+                    section.innerHTML = '<div class="error">Failed: ' + (data.error || 'Unknown') + '</div>';
+                    statusEl.textContent = 'Stopped due to error.';
+                    btn.disabled = false;
+                    return;
+                }
+
+                // Small delay between posts
+                await new Promise(r => setTimeout(r, 2000));
+            }
+
+            statusEl.textContent = 'All replies posted!';
+            btn.disabled = false;
+        }
+    </script>
+</body>
+</html>
+"""
+
+
+def _delay(lo=1.5, hi=3.5):
+    time.sleep(random.uniform(lo, hi))
+
+
+def session_exists():
+    return SESSION_PATH.exists()
+
+
+def load_context(playwright, headless=True):
+    browser = playwright.chromium.launch(
+        headless=headless,
+        args=["--disable-blink-features=AutomationControlled"],
+    )
+    context = browser.new_context(
+        storage_state=str(SESSION_PATH),
+        viewport={"width": 1280, "height": 900},
+        user_agent=_UA,
+    )
+    return browser, context
+
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE, session_exists=session_exists())
+
+
+@app.route('/login')
+def login():
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=False,
+            args=["--start-maximized", "--disable-blink-features=AutomationControlled"],
+        )
+        context = browser.new_context(viewport=None, user_agent=_UA)
+        page = context.new_page()
+        page.goto("https://business.google.com/")
+
+        print("\n" + "="*60)
+        print("  Log in to Google and navigate to business.google.com")
+        print("  Then press ENTER here to save the session")
+        print("="*60 + "\n")
+        input()
+
+        state = context.storage_state()
+        SESSION_PATH.write_text(json.dumps(state, indent=2))
+        browser.close()
+
+    return '<script>alert("Session saved!"); window.location.href="/";</script>'
+
+
+@app.route('/fetch', methods=['POST'])
+def fetch():
+    data = request.json
+    business_name = data.get('business', '')
+
+    if not session_exists():
+        return jsonify({"error": "No session. Please log in first."})
+
+    reviews = []
+    try:
+        with sync_playwright() as pw:
+            browser, context = load_context(pw, headless=False)
+            page = context.new_page()
+
+            page.goto("https://business.google.com/", wait_until="domcontentloaded", timeout=20000)
+            _delay(3, 4)
+
+            if "accounts.google.com" in page.url:
+                browser.close()
+                return jsonify({"error": "Session expired. Please log in again."})
+
+            # Find business card and click it
+            try:
+                card = page.get_by_text(re.compile(re.escape(business_name), re.I)).first
+                card.wait_for(state="visible", timeout=6000)
+                card.click()
+                page.wait_for_load_state("networkidle", timeout=12000)
+                _delay(2, 3)
+            except:
+                browser.close()
+                return jsonify({"error": f"Business '{business_name}' not found"})
+
+            # Click "Read reviews" button
+            try:
+                page.get_by_text(re.compile(r"read reviews", re.I)).first.click()
+                _delay(4, 5)
+            except:
+                browser.close()
+                return jsonify({"error": "Could not find 'Read reviews' button"})
+
+            # Wait for reviews iframe to load
+            # The reviews panel is an iframe with URL pattern:
+            # https://www.google.com/local/business/{id}/customers/reviews
+            # Must contain BOTH "/local/business/" AND "/customers/reviews"
+            reviews_frame = None
+            for attempt in range(20):
+                _delay(0.5, 0.8)
+
+                # Method 1: Check page.frames
+                for frame in page.frames:
+                    url = frame.url or ""
+                    if '/local/business/' in url and '/customers/reviews' in url:
+                        reviews_frame = frame
+                        break
+
+                if reviews_frame:
+                    break
+
+                # Method 2: Check iframe elements and match to frames
+                try:
+                    iframes = page.query_selector_all('iframe')
+                    for iframe in iframes:
+                        src = page.evaluate('el => el.src', iframe)
+                        if src and '/local/business/' in src and 'reviews' in src:
+                            # Found iframe element, find matching frame
+                            for frame in page.frames:
+                                if frame.url and src[:50] in frame.url:
+                                    reviews_frame = frame
+                                    break
+                        if reviews_frame:
+                            break
+                except:
+                    pass
+
+                if reviews_frame:
+                    break
+
+            if not reviews_frame:
+                browser.close()
+                return jsonify({"error": "Reviews iframe not found. The reviews panel may not have loaded."})
+
+            # Click "Unreplied" tab in the iframe (optional - shows all reviews anyway)
+            try:
+                reviews_frame.get_by_text("Unreplied", exact=True).click()
+                _delay(2, 3)
+            except:
+                pass  # Continue with "All" tab if Unreplied not found
+
+            # Scroll within iframe to load all reviews
+            for _ in range(8):
+                try:
+                    reviews_frame.evaluate('window.scrollBy(0, 400)')
+                except:
+                    pass
+                _delay(0.3, 0.5)
+
+            # Get content from iframe
+            body = reviews_frame.locator("body").inner_text(timeout=5000)
+            lines = [l.strip() for l in body.split('\n') if l.strip()]
+
+            # Extract ONLY unreplied reviews
+            # Pattern: Name -> metadata -> stars+date -> review text -> "Reply" button
+            # Replied reviews have: Name -> metadata -> stars+date -> review text -> Owner -> reply -> Edit/Delete
+            i = 0
+            while i < len(lines):
+                line = lines[i]
+
+                # Look for reviewer metadata: "X reviews • Y photos"
+                if re.search(r'\d+\s+reviews?\s*[•·]\s*\d+\s+photos?', line, re.I):
+                    name = lines[i - 1].strip() if i > 0 else ""
+
+                    # Skip header labels
+                    if name.lower() in ['all', 'replied', 'unreplied', 'newest', 'oldest', 'reviews', '']:
+                        i += 1
+                        continue
+
+                    # Find date line
+                    date_str = ""
+                    stars = 5
+                    date_line_idx = -1
+
+                    for j in range(i + 1, min(i + 4, len(lines))):
+                        m = re.search(r'(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago', lines[j], re.I)
+                        if m:
+                            date_str = m.group()
+                            date_line_idx = j
+                            star_count = lines[j].lower().count('star')
+                            if star_count > 0:
+                                stars = min(star_count, 5)
+                            break
+
+                    if date_line_idx == -1:
+                        i += 1
+                        continue
+
+                    # Find review text
+                    review_text = ""
+                    review_text_idx = -1
+
+                    for j in range(date_line_idx + 1, min(date_line_idx + 6, len(lines))):
+                        candidate = lines[j].strip()
+
+                        # Skip short lines and markers
+                        if len(candidate) < 15:
+                            continue
+                        if candidate.lower() in ['reply', 'edit', 'delete', 'new', 'owner']:
+                            continue
+                        if 'star' in candidate.lower():
+                            continue
+                        if re.match(r'^\d+\s+(second|minute|hour|day|week|month|year)s?\s+ago$', candidate, re.I):
+                            continue
+
+                        review_text = candidate
+                        review_text_idx = j
+                        break
+
+                    if not review_text or review_text_idx == -1:
+                        i += 1
+                        continue
+
+                    # Check if UNREPLIED: look for "Reply" button after review text
+                    # If we find "Owner", "Edit", or business name first, it's replied
+                    is_unreplied = False
+
+                    for j in range(review_text_idx + 1, min(review_text_idx + 6, len(lines))):
+                        check_line = lines[j].strip()
+
+                        if check_line == 'Reply':
+                            is_unreplied = True
+                            break
+                        if check_line == 'Owner':
+                            break
+                        if check_line == 'Edit':
+                            break
+                        if check_line == 'Delete':
+                            break
+                        if business_name and business_name.lower() in check_line.lower():
+                            break
+
+                    if is_unreplied:
+                        # Clean up review text
+                        if review_text.endswith('... View full review'):
+                            review_text = review_text.replace('... View full review', '...')
+                        elif review_text.endswith('View full review'):
+                            review_text = review_text.rsplit('View full review', 1)[0].strip()
+                            if not review_text.endswith('...'):
+                                review_text += '...'
+
+                        reviews.append({
+                            "name": name.split()[0] if name else "Customer",
+                            "full_name": name,
+                            "date": date_str,
+                            "stars": stars,
+                            "text": review_text[:600],
+                        })
+
+                i += 1
+
+            # Deduplicate
+            seen = set()
+            unique = []
+            for r in reviews:
+                key = r["full_name"] + r["text"][:50]
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(r)
+            reviews = unique
+
+            page.close()
+            browser.close()
+
+    except Exception as e:
+        return jsonify({"error": str(e)})
+
+    return jsonify({"reviews": reviews})
+
+
+@app.route('/generate', methods=['POST'])
+def generate():
+    data = request.json
+    name = data.get('name', 'Customer')
+    text = data.get('text', '')
+
+    client = anthropic.Anthropic()
+    prompt = f"""{REPLY_RULES}
+
+Reviewer name: {name}
+Review text: {text}
+
+Write ONE reply. Output ONLY the reply text, nothing else."""
+
+    response = client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=300,
+        messages=[{"role": "user", "content": prompt}]
+    )
+    reply = response.content[0].text.strip()
+
+    return jsonify({"reply": reply})
+
+
+@app.route('/post', methods=['POST'])
+def post():
+    data = request.json
+    business_name = data.get('business', '')
+    reviewer = data.get('reviewer', '')
+    reply_text = data.get('reply', '')
+
+    if not session_exists():
+        return jsonify({"success": False, "error": "No session"})
+
+    try:
+        with sync_playwright() as pw:
+            browser, context = load_context(pw, headless=False)
+            page = context.new_page()
+
+            page.goto("https://business.google.com/", wait_until="domcontentloaded", timeout=20000)
+            _delay(3, 4)
+
+            # Click business
+            card = page.get_by_text(re.compile(re.escape(business_name), re.I)).first
+            card.click()
+            _delay(4, 5)
+
+            # Click "Read reviews"
+            page.get_by_text(re.compile(r"read reviews", re.I)).first.click()
+            _delay(4, 5)
+
+            # Find reviews iframe using the same approach as /fetch
+            # This bypasses cross-origin restrictions by using Playwright's frame access
+            reviews_frame = None
+            for attempt in range(20):
+                _delay(0.5, 0.8)
+
+                # Method 1: Check page.frames
+                for frame in page.frames:
+                    url = frame.url or ""
+                    if '/local/business/' in url and '/customers/reviews' in url:
+                        reviews_frame = frame
+                        break
+
+                if reviews_frame:
+                    break
+
+                # Method 2: Check iframe elements and match to frames
+                try:
+                    iframes = page.query_selector_all('iframe')
+                    for iframe in iframes:
+                        src = page.evaluate('el => el.src', iframe)
+                        if src and '/local/business/' in src and 'reviews' in src:
+                            for frame in page.frames:
+                                if frame.url and src[:50] in frame.url:
+                                    reviews_frame = frame
+                                    break
+                        if reviews_frame:
+                            break
+                except:
+                    pass
+
+                if reviews_frame:
+                    break
+
+            if not reviews_frame:
+                browser.close()
+                return jsonify({"success": False, "error": "Reviews iframe not found"})
+
+            # Click Unreplied tab
+            for tab_name in ["Unreplied", "Haven't replied"]:
+                try:
+                    reviews_frame.get_by_text(tab_name, exact=True).click()
+                    _delay(4, 5)
+                    break
+                except:
+                    continue
+
+            # Scroll inside iframe to load all reviews
+            for _ in range(8):
+                try:
+                    reviews_frame.evaluate('window.scrollBy(0, 400)')
+                except:
+                    pass
+                _delay(0.5, 0.8)
+            _delay(2, 3)
+
+            # Strategy: Find all Reply buttons and match to reviewers by DOM position
+            # Each unreplied review has: Name -> metadata -> stars -> text -> Reply
+            # We need to find the Reply button that belongs to this reviewer
+
+            reply_clicked = False
+
+            try:
+                # Get the full text to find reviewer position
+                body_text = reviews_frame.locator("body").inner_text(timeout=5000)
+
+                if reviewer.lower() not in body_text.lower():
+                    browser.close()
+                    return jsonify({"success": False, "error": f"Reviewer '{reviewer}' not found in reviews"})
+
+                # Use JavaScript to find name element and its associated Reply button
+                # by walking forward through DOM siblings/descendants
+                result = reviews_frame.evaluate('''(reviewerName) => {
+                    // Get all elements that might contain the reviewer name
+                    const allElements = Array.from(document.querySelectorAll('*'));
+                    let nameElement = null;
+
+                    // Find the element that has EXACTLY the reviewer name as its text content
+                    for (const el of allElements) {
+                        // Get direct text content (excluding children's text)
+                        const directText = Array.from(el.childNodes)
+                            .filter(n => n.nodeType === Node.TEXT_NODE)
+                            .map(n => n.textContent.trim())
+                            .join('');
+
+                        // Also check innerText for simple elements
+                        const innerText = el.innerText?.trim() || '';
+
+                        if (directText === reviewerName ||
+                            (innerText === reviewerName && el.children.length === 0)) {
+                            nameElement = el;
+                            break;
+                        }
+                    }
+
+                    if (!nameElement) {
+                        // Fallback: partial match
+                        for (const el of allElements) {
+                            if (el.innerText?.trim() === reviewerName) {
+                                nameElement = el;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!nameElement) {
+                        return {status: "name_not_found", debug: "Could not find element with reviewer name"};
+                    }
+
+                    // Scroll name into view
+                    nameElement.scrollIntoView({block: 'center', behavior: 'instant'});
+
+                    // Strategy: Get bounding rect of name, then find Reply button
+                    // that appears BELOW the name (higher Y coordinate)
+                    const nameRect = nameElement.getBoundingClientRect();
+
+                    // Find all Reply elements
+                    const replyElements = Array.from(document.querySelectorAll('*')).filter(el => {
+                        const text = el.innerText?.trim();
+                        return text === 'Reply' && el.offsetParent !== null;
+                    });
+
+                    if (replyElements.length === 0) {
+                        return {status: "no_reply_buttons", debug: "No Reply buttons found on page"};
+                    }
+
+                    // Find the Reply button that is:
+                    // 1. Below the name element (Y > nameRect.bottom - 50)
+                    // 2. Closest to the name element vertically
+                    // 3. Not too far below (within ~400px to avoid next review's Reply)
+
+                    let bestReply = null;
+                    let bestDistance = Infinity;
+
+                    for (const reply of replyElements) {
+                        const replyRect = reply.getBoundingClientRect();
+
+                        // Reply should be below the name
+                        if (replyRect.top < nameRect.bottom - 50) continue;
+
+                        // Reply shouldn't be too far below (likely next review)
+                        const distance = replyRect.top - nameRect.bottom;
+                        if (distance > 500) continue;
+
+                        if (distance < bestDistance) {
+                            bestDistance = distance;
+                            bestReply = reply;
+                        }
+                    }
+
+                    if (!bestReply) {
+                        return {status: "reply_not_found", debug: `Found ${replyElements.length} Reply buttons but none matched position criteria`};
+                    }
+
+                    // Click the Reply button
+                    bestReply.scrollIntoView({block: 'center', behavior: 'instant'});
+                    bestReply.click();
+
+                    return {status: "clicked", debug: `Clicked Reply ${bestDistance}px below name`};
+                }''', reviewer)
+
+                if result.get('status') == 'clicked':
+                    reply_clicked = True
+                else:
+                    # Try alternative: click by using Playwright locator after scrolling
+                    reviews_frame.get_by_text(reviewer, exact=True).first.scroll_into_view_if_needed()
+                    _delay(0.5, 1)
+
+                    # Now click the first visible Reply button (should be for this review)
+                    reply_btn = reviews_frame.get_by_text("Reply", exact=True).first
+                    reply_btn.click()
+                    reply_clicked = True
+
+            except Exception as e:
+                browser.close()
+                return jsonify({"success": False, "error": f"Could not click Reply: {str(e)}"})
+
+            _delay(3, 4)
+
+            # Fill textarea
+            try:
+                textarea = reviews_frame.locator('textarea').first
+                textarea.wait_for(state="visible", timeout=10000)
+                textarea.fill(reply_text)
+                _delay(2, 3)
+            except Exception as e:
+                browser.close()
+                return jsonify({"success": False, "error": f"Could not fill reply textarea: {str(e)}"})
+
+            # Click submit button - look for button with "Reply" or "Post" text
+            try:
+                # Try various button selectors
+                submit_clicked = False
+
+                # Method 1: Find button by text
+                for btn_text in ["Reply", "Post", "Submit", "Send"]:
+                    try:
+                        btns = reviews_frame.get_by_role("button", name=btn_text)
+                        if btns.count() > 0:
+                            btns.first.click()
+                            submit_clicked = True
+                            break
+                    except:
+                        continue
+
+                # Method 2: JavaScript fallback
+                if not submit_clicked:
+                    reviews_frame.evaluate('''() => {
+                        const buttons = document.querySelectorAll('button');
+                        for (const btn of buttons) {
+                            const text = btn.textContent.toLowerCase().trim();
+                            if (text === 'reply' || text === 'post' || text === 'submit') {
+                                btn.click();
+                                return true;
+                            }
+                        }
+                        // Also try input[type="submit"]
+                        const submitBtn = document.querySelector('input[type="submit"]');
+                        if (submitBtn) {
+                            submitBtn.click();
+                            return true;
+                        }
+                        return false;
+                    }''')
+
+            except Exception as e:
+                browser.close()
+                return jsonify({"success": False, "error": f"Could not click submit button: {str(e)}"})
+
+            _delay(5, 6)
+
+            browser.close()
+
+        return jsonify({"success": True})
+
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)})
+
+
+@app.route('/post-one', methods=['POST'])
+def post_one():
+    """Post reply to the FIRST unreplied review (simpler - no name matching needed)"""
+    data = request.json
+    business_name = data.get('business', '')
+    reply_text = data.get('reply', '')
+
+    if not session_exists():
+        return jsonify({"success": False, "error": "No session"})
+
+    try:
+        with sync_playwright() as pw:
+            browser, context = load_context(pw, headless=False)
+            page = context.new_page()
+
+            page.goto("https://business.google.com/", wait_until="domcontentloaded", timeout=20000)
+            _delay(3, 4)
+
+            # Click business
+            card = page.get_by_text(re.compile(re.escape(business_name), re.I)).first
+            card.click()
+            _delay(4, 5)
+
+            # Click "Read reviews"
+            page.get_by_text(re.compile(r"read reviews", re.I)).first.click()
+            _delay(4, 5)
+
+            # Find reviews frame by checking content (URL may show as about:blank)
+            reviews_frame = None
+            for attempt in range(25):
+                _delay(0.5, 0.8)
+                for frame in page.frames:
+                    try:
+                        # Check if this frame contains reviews content
+                        text = frame.evaluate('() => document.body ? document.body.innerText.slice(0, 200) : ""')
+                        if 'Reply' in text and ('Unreplied' in text or 'Replied' in text):
+                            reviews_frame = frame
+                            break
+                    except:
+                        continue
+                if reviews_frame:
+                    break
+
+            if not reviews_frame:
+                browser.close()
+                return jsonify({"success": False, "error": "Reviews frame not found"})
+
+            # Click Unreplied tab in the iframe
+            try:
+                reviews_frame.get_by_text("Unreplied", exact=True).click()
+                _delay(2, 3)
+            except:
+                pass  # May already be on Unreplied
+
+            # Click the FIRST "Reply" link in the iframe
+            try:
+                reply_links = reviews_frame.get_by_text("Reply", exact=True)
+                count = reply_links.count()
+
+                if count == 0:
+                    browser.close()
+                    return jsonify({"success": False, "error": "No Reply buttons found"})
+
+                reply_links.first.scroll_into_view_if_needed()
+                _delay(0.5, 1)
+                reply_links.first.click()
+                _delay(2, 3)
+            except Exception as e:
+                browser.close()
+                return jsonify({"success": False, "error": f"Could not click Reply: {str(e)}"})
+
+            # Fill textarea in the iframe
+            try:
+                textarea = reviews_frame.locator('textarea').first
+                textarea.wait_for(state="visible", timeout=10000)
+                textarea.fill(reply_text)
+                _delay(2, 3)
+            except Exception as e:
+                browser.close()
+                return jsonify({"success": False, "error": f"Could not fill textarea: {str(e)}"})
+
+            # Click the submit button (Reply) in the reply form
+            # It's the button next to Cancel, near the textarea
+            try:
+                reviews_frame.evaluate('''() => {
+                    // Find the Cancel button first, then its sibling Reply button
+                    const buttons = document.querySelectorAll('button');
+                    for (const btn of buttons) {
+                        if (btn.textContent.trim() === 'Cancel' && btn.offsetParent !== null) {
+                            // Found Cancel, look for Reply button nearby
+                            const parent = btn.parentElement;
+                            const siblings = parent.querySelectorAll('button');
+                            for (const sib of siblings) {
+                                if (sib.textContent.trim() === 'Reply') {
+                                    sib.click();
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    // Fallback: find Reply button near textarea
+                    const textarea = document.querySelector('textarea');
+                    if (textarea) {
+                        let el = textarea.parentElement;
+                        for (let i = 0; i < 10 && el; i++) {
+                            const btns = el.querySelectorAll('button');
+                            for (const btn of btns) {
+                                if (btn.textContent.trim() === 'Reply' || btn.textContent.trim() === 'Save') {
+                                    btn.click();
+                                    return true;
+                                }
+                            }
+                            el = el.parentElement;
+                        }
+                    }
+                    return false;
+                }''')
+            except Exception as e:
+                browser.close()
+                return jsonify({"success": False, "error": f"Could not submit: {str(e)}"})
+
+            _delay(4, 5)
+            browser.close()
+
+        return jsonify({"success": True})
+
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)})
+
+
+if __name__ == '__main__':
+    print("\n" + "="*60)
+    print("  GBP Review Replies")
+    print("  Open: http://localhost:8502")
+    print("="*60 + "\n")
+    app.run(host='0.0.0.0', port=8502, debug=False)
